@@ -1,0 +1,1142 @@
+{
+  "name": "invoice_guard_ep63",
+  "nodes": [
+    {
+      "id": "cron-bill",
+      "name": "Daily Billing",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        -520
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "triggerAtHour": 9,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "issue",
+      "name": "Issue Invoices",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        260,
+        -520
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT issue_invoices(current_date) AS issued;",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "",
+          "name": ""
+        }
+      }
+    },
+    {
+      "id": "unsent",
+      "name": "Unsent Invoices",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        520,
+        -520
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT i.id, i.number, k.tg_chat_id, k.name FROM invoices i JOIN contracts c ON c.id = i.contract_id JOIN clients k ON k.id = c.client_id WHERE i.sent_at IS NULL AND i.status = 'open' AND k.tg_chat_id IS NOT NULL AND next_workday(current_date) = current_date;",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "",
+          "name": ""
+        }
+      }
+    },
+    {
+      "id": "has-invoice",
+      "name": "Has Invoice",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        780,
+        -520
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c-has-invoice",
+              "leftValue": "={{ $json.number }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "pdf",
+      "name": "Read PDF",
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
+      "position": [
+        1040,
+        -540
+      ],
+      "parameters": {
+        "operation": "read",
+        "fileSelector": "=/files/invoices/{{ $json.number }}.pdf",
+        "options": {}
+      }
+    },
+    {
+      "id": "send-pdf",
+      "name": "Send Invoice",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1300,
+        -540
+      ],
+      "parameters": {
+        "operation": "sendDocument",
+        "chatId": "={{ $('Unsent Invoices').item.json.tg_chat_id }}",
+        "binaryData": true,
+        "binaryPropertyName": "data",
+        "additionalFields": {
+          "caption": "={{ 'Счет ' + $('Unsent Invoices').item.json.number + ' за поддержку.' }}"
+        }
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "",
+          "name": ""
+        }
+      }
+    },
+    {
+      "id": "mark-sent",
+      "name": "Mark Sent",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1560,
+        -540
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE invoices SET sent_at = now() WHERE id = $1::bigint;",
+        "options": {
+          "queryReplacement": "={{ [ $('Unsent Invoices').item.json.id ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "",
+          "name": ""
+        }
+      }
+    },
+    {
+      "id": "cron-touch",
+      "name": "Daily Touches",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        -220
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "triggerAtHour": 10,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "due",
+      "name": "Due Touches",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        260,
+        -280
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM due_touches(current_date);",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "",
+          "name": ""
+        }
+      }
+    },
+    {
+      "id": "touch-text",
+      "name": "Touch Text",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        520,
+        -280
+      ],
+      "parameters": {
+        "jsCode": "// Ловушка 2: тексты лестницы касаний. Даты и рабочие дни уже посчитала база.\nfunction rub(kopeks) {\n  const k = Math.abs(Number(kopeks));\n  return String(Math.floor(k / 100)).replace(/\\B(?=(\\d{3})+(?!\\d))/g, ' ') + ',' + String(k % 100).padStart(2, '0') + ' ₽';\n}\n\nconst out = [];\n$input.all().forEach((item, index) => {\n  const t = item.json;\n  if (!t.invoice_id) return;\n  const due = String(t.due_on).slice(0, 10).split('-').reverse().join('.');\n  const toAdmin = t.stage === 'escalate' || !t.chat_id;\n  let text;\n  if (t.stage === 'before') text = 'Напоминаем: счёт ' + t.number + ' на ' + rub(t.left_kopeks) + ', срок оплаты ' + due + '.';\n  else if (t.stage === 'due') text = 'Сегодня срок оплаты по счёту ' + t.number + ', остаток ' + rub(t.left_kopeks) + '. Если уже оплатили, спасибо.';\n  else text = 'Задача менеджеру: ' + t.client + ', счёт ' + t.number + ' просрочен (срок ' + due + '), остаток ' + rub(t.left_kopeks) + '. Позвоните клиенту.';\n  if (toAdmin && t.stage !== 'escalate') text = 'У клиента ' + t.client + ' нет чата с ботом. Отправьте сами: ' + text;\n  out.push({ json: { invoiceId: t.invoice_id, stage: t.stage, to: toAdmin ? $env.ADMIN_CHAT_ID : t.chat_id, text }, pairedItem: { item: index } });\n});\nreturn out;"
+      }
+    },
+    {
+      "id": "send-touch",
+      "name": "Send Touch",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        780,
+        -280
+      ],
+      "parameters": {
+        "chatId": "={{ $json.to }}",
+        "text": "={{ $json.text }}",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "",
+          "name": ""
+        }
+      }
+    },
+    {
+      "id": "mark-touch",
+      "name": "Mark Touch",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1040,
+        -280
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO touches (invoice_id, stage) VALUES ($1::bigint, $2) ON CONFLICT DO NOTHING;",
+        "options": {
+          "queryReplacement": "={{ [ $('Touch Text').item.json.invoiceId, $('Touch Text').item.json.stage ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "",
+          "name": ""
+        }
+      }
+    },
+    {
+      "id": "report",
+      "name": "Unsent Report",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        260,
+        -100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT string_agg(number, ', ' ORDER BY number) AS list FROM invoices WHERE sent_at IS NULL AND status = 'open';",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "",
+          "name": ""
+        }
+      }
+    },
+    {
+      "id": "has-unsent",
+      "name": "Has Unsent",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        520,
+        -100
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c-has-unsent",
+              "leftValue": "={{ $json.list }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "warn",
+      "name": "Warn Unsent",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        780,
+        -100
+      ],
+      "parameters": {
+        "chatId": "={{ $env.ADMIN_CHAT_ID }}",
+        "text": "={{ 'Не отправлены счета (нет PDF или чата клиента): ' + $json.list }}",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "",
+          "name": ""
+        }
+      }
+    },
+    {
+      "id": "tg-trigger",
+      "name": "Telegram Trigger",
+      "type": "n8n-nodes-base.telegramTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        320
+      ],
+      "parameters": {
+        "updates": [
+          "message",
+          "callback_query"
+        ],
+        "additionalFields": {}
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "",
+          "name": ""
+        }
+      }
+    },
+    {
+      "id": "route",
+      "name": "Route",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        260,
+        320
+      ],
+      "parameters": {
+        "jsCode": "// Разбор входящего события. Те же функции, что в validate_logic.mjs.\nfunction isAdmin(fromId, adminId) {\n  return Number(adminId) !== 0 && String(fromId) === String(adminId);\n}\n\nfunction parseCommand(text) {\n  const t = String(text || '').trim();\n  if (/^\\/start\\b/.test(t)) return { kind: 'start' };\n  let m = /^\\/pay\\s+([\\s\\S]{10,1000})$/.exec(t);\n  if (m) return { kind: 'pay', line: m[1].replace(/\\s+/g, ' ').trim() };\n  m = /^\\/assign\\s+(\\d{1,12})\\s+(\\d{4}-\\d{4,})$/.exec(t);\n  if (m) return { kind: 'assign', paymentId: Number(m[1]), number: m[2] };\n  return { kind: 'help' };\n}\n\nfunction parseCallback(data) {\n  let m = /^ok:(\\d{1,12}):(\\d{1,12})$/.exec(String(data || ''));\n  if (m) return { action: 'ok', paymentId: Number(m[1]), invoiceId: Number(m[2]) };\n  m = /^no:(\\d{1,12})$/.exec(String(data || ''));\n  if (m) return { action: 'no', paymentId: Number(m[1]), invoiceId: 0 };\n  return null;\n}\n\nconst u = $input.first().json;\nconst admin = $env.ADMIN_CHAT_ID;\nif (u.callback_query) {\n  const cq = u.callback_query;\n  const chatId = (cq.message && cq.message.chat && cq.message.chat.id) || cq.from.id;\n  const c = parseCallback(cq.data);\n  if (!isAdmin(cq.from.id, admin)) return [{ json: { kind: 'help', chatId, text: 'Решение по платежу принимает только администратор.' } }];\n  if (!c) return [{ json: { kind: 'help', chatId, text: 'Кнопка не распознана.' } }];\n  return [{ json: { kind: c.action === 'ok' ? 'confirm' : 'reject', chatId, fromId: cq.from.id, paymentId: c.paymentId, invoiceId: c.invoiceId, number: '' } }];\n}\nconst msg = u.message;\nif (!msg) return [{ json: { kind: 'ignore' } }];\nconst chatId = msg.chat.id;\nconst c = parseCommand(msg.text);\nif (c.kind === 'start') return [{ json: { kind: 'help', chatId, text: 'Ваш номер чата: ' + chatId + '. Передайте его менеджеру студии, чтобы получать счета.' } }];\nif (c.kind === 'help') return [{ json: { kind: 'help', chatId, text: 'Администратор: /pay СТРОКА_ВЫПИСКИ или /assign НОМЕР_ПЛАТЕЖА НОМЕР_СЧЕТА. Клиент: /start.' } }];\nif (!isAdmin(msg.from.id, admin)) return [{ json: { kind: 'help', chatId, text: 'Эта команда только для администратора.' } }];\nif (c.kind === 'pay') return [{ json: { kind: 'pay', chatId, line: c.line } }];\nreturn [{ json: { kind: 'confirm', chatId, fromId: msg.from.id, paymentId: c.paymentId, invoiceId: 0, number: c.number } }];"
+      }
+    },
+    {
+      "id": "switch",
+      "name": "Switch",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        520,
+        320
+      ],
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "sw-pay",
+                    "leftValue": "={{ $json.kind }}",
+                    "rightValue": "pay",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "options": {},
+              "renameOutput": true,
+              "outputKey": "pay"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "sw-confirm",
+                    "leftValue": "={{ $json.kind }}",
+                    "rightValue": "confirm",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "options": {},
+              "renameOutput": true,
+              "outputKey": "confirm"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "sw-reject",
+                    "leftValue": "={{ $json.kind }}",
+                    "rightValue": "reject",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "options": {},
+              "renameOutput": true,
+              "outputKey": "reject"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "sw-help",
+                    "leftValue": "={{ $json.kind }}",
+                    "rightValue": "help",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "options": {},
+              "renameOutput": true,
+              "outputKey": "help"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "ollama",
+      "name": "Ollama Parse Line",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        800,
+        100
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "http://ollama:11434/api/generate",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: $env.OLLAMA_MODEL || 'qwen2.5:7b', stream: false, format: 'json', options: { temperature: 0 }, prompt: 'Extract from the Russian bank statement line the payer INN, the paid amount and the invoice number if present. Return only JSON with keys inn, amount, invoice_number. Copy digits exactly, never invent. Line: ' + $json.line }) }}",
+        "options": {
+          "timeout": 180000
+        }
+      }
+    },
+    {
+      "id": "check",
+      "name": "Check Extraction",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1060,
+        100
+      ],
+      "parameters": {
+        "jsCode": "// Ловушка 1: ИНН, сумма и номер счёта от модели обязаны буквально быть в строке выписки.\nfunction parseRubles(value) {\n  const s = String(value ?? '').replace(/[\\s  ]/g, '').replace(/(руб(лей|ля|ль)?\\.?|р\\.|₽)$/i, '');\n  const m = /^(\\d{1,12})(?:[.,](\\d{1,2}))?$/.exec(s);\n  if (!m) return null;\n  const k = Number(m[1]) * 100 + Number((m[2] || '').padEnd(2, '0'));\n  return k > 0 ? k : null;\n}\n\nfunction amountsInText(line) {\n  const found = String(line).match(/\\d{1,3}(?:[   ]\\d{3})+(?:[.,]\\d{1,2})?|\\d+(?:[.,]\\d{1,2})?/g) || [];\n  return found.map(parseRubles).filter((k) => k !== null);\n}\n\nfunction checkExtraction(model, line) {\n  const inn = String(model?.inn ?? '').replace(/\\s/g, '');\n  if (!/^(\\d{10}|\\d{12})$/.test(inn)) return { ok: false, why: 'ИНН не распознан' };\n  if (!(String(line).match(/\\d+/g) || []).includes(inn)) return { ok: false, why: 'такого ИНН нет в строке выписки' };\n  const kopeks = parseRubles(model?.amount);\n  if (kopeks === null) return { ok: false, why: 'сумма не распознана' };\n  if (!amountsInText(line).includes(kopeks)) return { ok: false, why: 'такой суммы нет в строке выписки' };\n  let number = String(model?.invoice_number ?? '').trim();\n  if (!/^\\d{4}-\\d{4,}$/.test(number) || !String(line).includes(number)) number = null;\n  return { ok: true, inn, kopeks, number };\n}\n\nconst line = $('Route').first().json.line;\nlet model = {};\ntry { model = JSON.parse($json.response || '{}'); } catch (e) { model = {}; }\nreturn [{ json: { ...checkExtraction(model, line), line } }];"
+      }
+    },
+    {
+      "id": "check-ok",
+      "name": "Extraction OK",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1320,
+        100
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c-check-ok",
+              "leftValue": "={{ $json.ok }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "register",
+      "name": "Register Payment",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1580,
+        20
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT register_payment(md5(lower($1)), $2, $3::bigint, $1, NULLIF($4, '')) AS r;",
+        "options": {
+          "queryReplacement": "={{ [ $json.line, $json.inn, $json.kopeks, $json.number || '' ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "",
+          "name": ""
+        }
+      }
+    },
+    {
+      "id": "pay-text",
+      "name": "Payment Text",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1840,
+        20
+      ],
+      "parameters": {
+        "jsCode": "// Текст по итогу register_payment.\nfunction rub(kopeks) {\n  const k = Math.abs(Number(kopeks));\n  return String(Math.floor(k / 100)).replace(/\\B(?=(\\d{3})+(?!\\d))/g, ' ') + ',' + String(k % 100).padStart(2, '0') + ' ₽';\n}\n\nconst r = $json.r || {};\nconst p = $('Check Extraction').first().json;\nif (r.status === 'duplicate') return [{ json: { text: 'Эта строка выписки уже обработана.', buttons: false } }];\nconst head = 'Платёж ' + r.payment_id + ': ' + rub(p.kopeks) + ', ИНН ' + p.inn + '.';\nif (r.status === 'auto') return [{ json: { text: head + '\\nСчёт ' + r.number + ' оплачен, акт закрыт: сумма совпала до копейки.', buttons: false } }];\nif (r.invoice_id) return [{ json: { text: head + '\\nАкт НЕ закрыт: ' + r.reason + '.\\nСчёт ' + r.number + ', остаток ' + rub(r.left_kopeks) + '. Решает человек.', buttons: true, paymentId: r.payment_id, invoiceId: r.invoice_id } }];\nreturn [{ json: { text: head + '\\nАкт НЕ закрыт: ' + r.reason + '.\\nПривяжите вручную: /assign ' + r.payment_id + ' НОМЕР_СЧЕТА', buttons: false } }];"
+      }
+    },
+    {
+      "id": "need-btn",
+      "name": "Needs Buttons",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2100,
+        20
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c-need-btn",
+              "leftValue": "={{ $json.buttons }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "ask",
+      "name": "Ask Admin",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        2360,
+        -40
+      ],
+      "parameters": {
+        "chatId": "={{ $env.ADMIN_CHAT_ID }}",
+        "text": "={{ $json.text }}",
+        "replyMarkup": "inlineKeyboard",
+        "inlineKeyboard": {
+          "rows": [
+            {
+              "row": {
+                "buttons": [
+                  {
+                    "text": "Подтвердить",
+                    "additionalFields": {
+                      "callback_data": "={{ 'ok:' + $json.paymentId + ':' + $json.invoiceId }}"
+                    }
+                  },
+                  {
+                    "text": "Отклонить",
+                    "additionalFields": {
+                      "callback_data": "={{ 'no:' + $json.paymentId }}"
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "",
+          "name": ""
+        }
+      }
+    },
+    {
+      "id": "info",
+      "name": "Inform Admin",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        2360,
+        140
+      ],
+      "parameters": {
+        "chatId": "={{ $env.ADMIN_CHAT_ID }}",
+        "text": "={{ $json.text }}",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "",
+          "name": ""
+        }
+      }
+    },
+    {
+      "id": "bad-line",
+      "name": "Unreadable Line",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1580,
+        220
+      ],
+      "parameters": {
+        "chatId": "={{ $('Route').first().json.chatId }}",
+        "text": "={{ 'Платёж не записан: ' + $json.why + '. Проверьте строку и отправьте снова.' }}",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "",
+          "name": ""
+        }
+      }
+    },
+    {
+      "id": "confirm",
+      "name": "Confirm Payment",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        800,
+        340
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT confirm_payment($1::bigint, COALESCE(NULLIF($2::bigint, 0), (SELECT id FROM invoices WHERE number = $3), 0), $4::bigint) AS r;",
+        "options": {
+          "queryReplacement": "={{ [ $json.paymentId, $json.invoiceId, $json.number, $json.fromId ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "",
+          "name": ""
+        }
+      }
+    },
+    {
+      "id": "reject",
+      "name": "Reject Payment",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        800,
+        500
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT reject_payment($1::bigint, $2::bigint) AS r;",
+        "options": {
+          "queryReplacement": "={{ [ $json.paymentId, $json.fromId ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "",
+          "name": ""
+        }
+      }
+    },
+    {
+      "id": "decide-text",
+      "name": "Decision Text",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1060,
+        420
+      ],
+      "parameters": {
+        "jsCode": "// Ответ после решения человека.\nfunction rub(kopeks) {\n  const k = Math.abs(Number(kopeks));\n  return String(Math.floor(k / 100)).replace(/\\B(?=(\\d{3})+(?!\\d))/g, ' ') + ',' + String(k % 100).padStart(2, '0') + ' ₽';\n}\n\nconst r = $json.r || {};\nconst k = $('Route').first().json.kind;\nlet text;\nif (!r.ok) text = 'Не выполнено: ' + (r.reason || 'нет данных') + '.';\nelse if (k === 'reject') text = 'Платёж отклонён, акт остаётся открытым.';\nelse if (Number(r.left_kopeks) === 0) text = 'Подтверждено: счёт ' + r.number + ' оплачен полностью, акт закрыт.';\nelse text = 'Подтверждено частично: по счёту ' + r.number + ' остаток ' + rub(r.left_kopeks) + ', акт открыт.';\nreturn [{ json: { text } }];"
+      }
+    },
+    {
+      "id": "decide-send",
+      "name": "Send Decision",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1320,
+        420
+      ],
+      "parameters": {
+        "chatId": "={{ $('Route').first().json.chatId }}",
+        "text": "={{ $json.text }}",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "",
+          "name": ""
+        }
+      }
+    },
+    {
+      "id": "help",
+      "name": "Help Reply",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        800,
+        660
+      ],
+      "parameters": {
+        "chatId": "={{ $json.chatId }}",
+        "text": "={{ $json.text }}",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "",
+          "name": ""
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Daily Billing": {
+      "main": [
+        [
+          {
+            "node": "Issue Invoices",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Issue Invoices": {
+      "main": [
+        [
+          {
+            "node": "Unsent Invoices",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Unsent Invoices": {
+      "main": [
+        [
+          {
+            "node": "Has Invoice",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Invoice": {
+      "main": [
+        [
+          {
+            "node": "Read PDF",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read PDF": {
+      "main": [
+        [
+          {
+            "node": "Send Invoice",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Invoice": {
+      "main": [
+        [
+          {
+            "node": "Mark Sent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Daily Touches": {
+      "main": [
+        [
+          {
+            "node": "Due Touches",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Unsent Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Due Touches": {
+      "main": [
+        [
+          {
+            "node": "Touch Text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Touch Text": {
+      "main": [
+        [
+          {
+            "node": "Send Touch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Touch": {
+      "main": [
+        [
+          {
+            "node": "Mark Touch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Unsent Report": {
+      "main": [
+        [
+          {
+            "node": "Has Unsent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Unsent": {
+      "main": [
+        [
+          {
+            "node": "Warn Unsent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Telegram Trigger": {
+      "main": [
+        [
+          {
+            "node": "Route",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route": {
+      "main": [
+        [
+          {
+            "node": "Switch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Switch": {
+      "main": [
+        [
+          {
+            "node": "Ollama Parse Line",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Confirm Payment",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reject Payment",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Help Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ollama Parse Line": {
+      "main": [
+        [
+          {
+            "node": "Check Extraction",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Extraction": {
+      "main": [
+        [
+          {
+            "node": "Extraction OK",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extraction OK": {
+      "main": [
+        [
+          {
+            "node": "Register Payment",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Unreadable Line",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Register Payment": {
+      "main": [
+        [
+          {
+            "node": "Payment Text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Payment Text": {
+      "main": [
+        [
+          {
+            "node": "Needs Buttons",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Needs Buttons": {
+      "main": [
+        [
+          {
+            "node": "Ask Admin",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Inform Admin",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Confirm Payment": {
+      "main": [
+        [
+          {
+            "node": "Decision Text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reject Payment": {
+      "main": [
+        [
+          {
+            "node": "Decision Text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Decision Text": {
+      "main": [
+        [
+          {
+            "node": "Send Decision",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "tags": []
+}
